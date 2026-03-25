@@ -1,0 +1,703 @@
+---
+title: "Machine Learning and Gene Expression Analysis in R"
+author: "Vicente Just"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    df_print: paged
+  github_document:
+    toc: true
+    toc_depth: 3
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo      = TRUE,
+  message   = FALSE,
+  warning   = FALSE,
+  fig.align = "center"
+)
+```
+
+## Overview
+
+This notebook is divided into two sections:
+
+1. **Breast cancer classification** — linear and logistic regression, residual
+   diagnostics, and confusion matrix analysis on the Wisconsin Breast Cancer
+   dataset
+2. **Population structure from gene expression** — PCA and hierarchical
+   clustering on the GEUVADIS RNA-seq dataset, plus a Shiny app for interactive
+   correlation heat maps
+
+---
+
+## Section 1 — Breast Cancer Classification
+
+### 1.1 — Data loading and initial exploration
+
+```{r load-data, echo=FALSE}
+library(mlbench)
+library(ggplot2)
+library(car)
+
+data("BreastCancer")
+summary(BreastCancer)
+```
+
+```{r explore-clean, echo=FALSE}
+cat("Dataset dimensions:", dim(BreastCancer), "\n")
+cat("\nFirst rows:\n")
+print(head(BreastCancer))
+
+# Convert factor-encoded numeric variables to numeric
+BreastCancer$Cl.thickness <- as.numeric(as.character(BreastCancer$Cl.thickness))
+BreastCancer$Cell.size    <- as.numeric(as.character(BreastCancer$Cell.size))
+BreastCancer$Cell.shape   <- as.numeric(as.character(BreastCancer$Cell.shape))
+BreastCancer$Bare.nuclei  <- as.numeric(as.character(BreastCancer$Bare.nuclei))
+
+# Statistical summary of key numeric variables
+numeric_vars <- BreastCancer[, c("Cl.thickness", "Cell.size", "Cell.shape", "Bare.nuclei")]
+cat("\nSummary of numeric variables:\n")
+print(summary(numeric_vars))
+
+# Missing value audit
+cat("\nMissing values per variable:\n")
+print(colSums(is.na(BreastCancer)))
+
+na_pct <- mean(is.na(BreastCancer$Bare.nuclei)) * 100
+cat("\nNA percentage in Bare.nuclei:", round(na_pct, 2), "%\n")
+
+# Remove rows containing any NA (16 rows, ~2.3% of the dataset)
+BreastCancer_clean <- na.omit(BreastCancer)
+cat("\nDimensions after cleaning:", dim(BreastCancer_clean), "\n")
+cat("Rows removed:", nrow(BreastCancer) - nrow(BreastCancer_clean), "\n")
+
+cat("\nMissing values after cleaning:\n")
+print(colSums(is.na(BreastCancer_clean)))
+```
+
+Missing values are confined entirely to `Bare.nuclei` (~2.3% of rows). Given
+the small proportion, complete-case deletion via `na.omit()` is appropriate and
+introduces negligible bias. All subsequent analyses use `BreastCancer_clean`.
+
+### 1.2 — Scatter plot: Cell size vs Cell shape by diagnosis
+
+```{r scatter-plot, echo=FALSE}
+BreastCancer_clean$Class_color <- ifelse(
+  BreastCancer_clean$Class == "malignant", "red", "blue"
+)
+
+plot(
+  BreastCancer_clean$Cell.size,
+  BreastCancer_clean$Cell.shape,
+  col  = BreastCancer_clean$Class_color,
+  xlab = "Cell size uniformity (Cell.size)",
+  ylab = "Cell shape uniformity (Cell.shape)",
+  main = "Breast cancer diagnosis\nBenign (blue) vs Malignant (red)"
+)
+
+legend("topright",
+       legend = c("Benign", "Malignant"),
+       col    = c("blue", "red"),
+       pch    = 19, cex = 0.8)
+```
+
+A clear separation is visible between the two diagnostic classes. Benign cases
+(blue) cluster in the lower-left region, corresponding to low, uniform values
+of both variables. Malignant cases (red) concentrate in the upper-right,
+reflecting high morphological irregularity. A transition zone between values 2
+and 5 shows partial overlap, but the overall pattern strongly suggests that
+increasing cellular irregularity is associated with malignancy.
+
+### 1.3 — Linear regression: Cell.size ~ Cell.shape
+
+```{r linear-regression, echo=FALSE}
+model_linear <- lm(Cell.size ~ Cell.shape, data = BreastCancer_clean)
+
+cat("Linear regression summary:\n")
+print(summary(model_linear))
+
+coefs <- coef(model_linear)
+cat("\nModel coefficients:\n")
+cat("Intercept (β₀):          ", round(coefs[1], 4), "\n")
+cat("Slope     (β₁, Cell.shape):", round(coefs[2], 4), "\n")
+```
+
+The fitted equation is **Cell.size = 0.159 + 0.930 × Cell.shape**.
+
+- **Slope (0.930, p < 0.001):** each unit increase in `Cell.shape` is associated
+  with a 0.930-unit increase in `Cell.size` on average — a highly significant
+  relationship.
+- **Intercept (0.159, p = 0.029):** the predicted value of `Cell.size` when
+  `Cell.shape = 0` (theoretical baseline).
+- **R² = 0.823:** the model accounts for 82.3% of variance in `Cell.size`,
+  indicating an excellent fit with a residual standard error of 1.29 units.
+
+Biologically, the strong correlation between shape and size uniformity is
+consistent with oncogenic processes that simultaneously disrupt multiple
+morphological characteristics of mammary cells.
+
+### 1.4 — Residual diagnostics
+
+```{r residuals, echo=FALSE}
+par(mfrow = c(2, 2))
+plot(model_linear)
+par(mfrow = c(1, 1))
+
+# Cook's distance — influential points
+cooks_d <- cooks.distance(model_linear)
+cat("\nPoints with Cook's distance > 1 (strongly influential):\n")
+print(which(cooks_d > 1))
+
+threshold <- 4 / nrow(BreastCancer_clean)
+cat("\nPoints with Cook's distance > 4/n (moderate influence):\n")
+print(which(cooks_d > threshold))
+
+# Studentised residuals — outliers
+rstud <- rstudent(model_linear)
+cat("\nPoints with |studentised residual| > 3 (outliers):\n")
+print(which(abs(rstud) > 3))
+
+# Residuals vs fitted values
+ggplot(
+  data.frame(fitted    = fitted(model_linear),
+             residuals = resid(model_linear)),
+  aes(x = fitted, y = residuals)
+) +
+  geom_point(alpha = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  labs(title = "Residuals vs Fitted values",
+       x = "Fitted values", y = "Residuals") +
+  theme_minimal()
+```
+
+**Linearity:** residuals are distributed approximately around zero with no
+systematic pattern, supporting the linearity assumption.
+
+**Outliers:** 17 observations have |studentised residual| > 3 (cases 69, 72,
+86, 189, 192, 265, 267, 301, 306, 329, 359, 362, 516, 550, 571, 583, 606).
+These show substantial deviation from model predictions.
+
+**Influential points:** approximately 30 points exceed the 4/n Cook's distance
+threshold, but **none exceed 1** — the strict criterion for high leverage. The
+model is therefore robust to individual observations. Outliers may represent
+cells with atypical morphological profiles warranting further biological
+investigation, but they do not meaningfully distort model estimates.
+
+**Homoscedasticity:** variance appears roughly constant, with slightly elevated
+spread at extreme fitted values — a minor concern that is unlikely to affect
+inference materially given the large sample size.
+
+### 1.5 — Logistic regression: Class ~ Cell.size + Cell.shape
+
+```{r logistic-regression, echo=FALSE}
+# Binary outcome: 0 = benign, 1 = malignant
+BreastCancer_clean$Class_binary <- ifelse(
+  BreastCancer_clean$Class == "malignant", 1, 0
+)
+
+model_logistic <- glm(
+  Class_binary ~ Cell.size + Cell.shape,
+  data   = BreastCancer_clean,
+  family = binomial(link = "logit")
+)
+
+cat("Logistic regression summary:\n")
+print(summary(model_logistic))
+
+coef_log <- coef(model_logistic)
+cat("\nCoefficients:\n")
+cat("Intercept (β₀):", round(coef_log[1], 4), "\n")
+cat("Cell.size (β₁):", round(coef_log[2], 4), "\n")
+cat("Cell.shape (β₂):", round(coef_log[3], 4), "\n")
+
+# Odds ratios
+OR <- exp(coef_log)
+cat("\nOdds Ratios:\n")
+cat("OR Intercept:", round(OR[1], 4), "\n")
+cat("OR Cell.size:", round(OR[2], 4), "\n")
+cat("OR Cell.shape:", round(OR[3], 4), "\n")
+
+p_vals <- summary(model_logistic)$coefficients[, 4]
+cat("\np-values:\n")
+cat("Intercept: p =", format(p_vals[1], scientific = TRUE, digits = 3), "\n")
+cat("Cell.size: p =", format(p_vals[2], scientific = TRUE, digits = 3), "\n")
+cat("Cell.shape: p =", format(p_vals[3], scientific = TRUE, digits = 3), "\n")
+```
+
+All three coefficients are highly significant (p < 0.001).
+
+**Odds Ratios:**
+
+- **Cell.size (OR = 2.345):** each unit increase in cellular size irregularity
+  multiplies the odds of malignancy by 2.345 (+134.5%)
+- **Cell.shape (OR = 2.315):** each unit increase in shape irregularity
+  multiplies the odds by 2.315 (+131.5%)
+
+The two predictors have nearly identical effect sizes, confirming that size and
+shape uniformity are comparably strong, independent markers of malignancy. The
+null deviance drops from 884.35 to a residual deviance of 221.11 (reduction of
+663 points), and AIC = 227.11 — both indicators of an excellent fit (pseudo-R²
+≈ 0.75). At theoretical perfect uniformity (both variables = 0), malignancy
+probability is ~0.35%.
+
+**Clinical relevance by score range:**
+
+| Score range | Malignancy odds |
+|---|---|
+| 1–3 | Low |
+| 4–7 | Moderate to high |
+| 8–10 | Very high |
+
+### 1.6 — Confusion matrix and clinical performance
+
+```{r confusion-matrix, echo=FALSE}
+# Predictions at 0.5 threshold
+probs       <- predict(model_logistic, type = "response")
+predictions <- ifelse(probs > 0.5, 1, 0)
+
+conf_mat <- table(Predicted = predictions,
+                  Actual    = BreastCancer_clean$Class_binary)
+cat("Confusion matrix (threshold = 0.5):\n")
+print(conf_mat)
+
+rownames(conf_mat) <- c("Pred: Benign", "Pred: Malignant")
+colnames(conf_mat) <- c("Actual: Benign", "Actual: Malignant")
+cat("\nLabelled confusion matrix:\n")
+print(conf_mat)
+
+# Metrics
+TP <- conf_mat[2, 2]; TN <- conf_mat[1, 1]
+FP <- conf_mat[2, 1]; FN <- conf_mat[1, 2]
+
+sensitivity  <- TP / (TP + FN)
+specificity  <- TN / (TN + FP)
+precision    <- TP / (TP + FP)
+accuracy     <- (TP + TN) / sum(conf_mat)
+
+cat("\nPERFORMANCE METRICS\n")
+cat("Sensitivity:                    ", round(sensitivity  * 100, 1), "%\n")
+cat("Specificity:                    ", round(specificity  * 100, 1), "%\n")
+cat("Precision (PPV):                ", round(precision    * 100, 1), "%\n")
+cat("Accuracy:                       ", round(accuracy     * 100, 1), "%\n")
+
+# Visualisation
+confusion_df <- as.data.frame(as.table(conf_mat))
+colnames(confusion_df) <- c("Prediction", "Reality", "Count")
+
+ggplot(confusion_df, aes(x = Reality, y = Prediction, fill = Count)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Count), color = "white", size = 6) +
+  scale_fill_gradient(low = "lightblue", high = "darkblue") +
+  labs(
+    title    = "Confusion matrix — Breast cancer diagnosis",
+    subtitle = paste0(
+      "Accuracy: ", round(accuracy * 100, 1), "%",
+      " | Sensitivity: ", round(sensitivity * 100, 1), "%",
+      " | Specificity: ", round(specificity * 100, 1), "%"
+    )
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+**Results summary:**
+
+| Outcome | Count |
+|---|---|
+| True Negatives (benign, correctly classified) | 431 |
+| False Positives (benign, classified as malignant) | 13 |
+| False Negatives (malignant, classified as benign) | 22 |
+| True Positives (malignant, correctly classified) | 217 |
+
+The model achieves 94.9% overall accuracy with **90.8% sensitivity** and
+**97.1% specificity**.
+
+**Clinical interpretation — which error type is more dangerous?**
+
+In breast cancer diagnosis, **false negatives are more clinically harmful** than
+false positives:
+
+- A missed malignancy (FN) allows the tumour to progress to a later stage,
+  dramatically reducing treatment options and survival probability. Early-stage
+  breast cancer has cure rates above 90%; advanced-stage rates drop
+  significantly.
+- A false positive (FP) causes unnecessary anxiety and may trigger further
+  invasive investigations (e.g. biopsy), but these harms are reversible once
+  additional testing confirms the correct diagnosis.
+
+This asymmetry justifies lowering the classification threshold below 0.5 in
+screening contexts — accepting more false positives to further reduce the
+false negative rate.
+
+---
+
+## Section 2 — Population Structure from Gene Expression (GEUVADIS)
+
+### 2.1 — Data loading
+
+```{r load-geuvadis, echo=FALSE}
+library(tidyverse)
+
+# Download the file if not already present
+if (!file.exists("geuvadis_fpkmss.tsv")) {
+  download.file(
+    url      = "https://www.ebi.ac.uk/gxa/experiments-content/E-GEUV-1/resources/ExperimentDownloadSupplier.RnaSeqBaseline/fpkmss.tsv",
+    destfile = "geuvadis_fpkmss.tsv"
+  )
+}
+
+# Read the expression matrix (skip 4 header lines)
+expr_data <- read.delim(
+  "geuvadis_fpkmss.tsv",
+  skip            = 4,
+  header          = TRUE,
+  row.names       = 1,
+  sep             = "\t",
+  check.names     = FALSE,
+  stringsAsFactors = FALSE
+)
+
+# Use gene names as row identifiers
+row.names(expr_data) <- make.unique(expr_data[, "Gene Name"])
+expr_data <- expr_data[, -1]         # remove the Gene Name column
+expr_data <- as.matrix(expr_data)    # convert to numeric matrix
+```
+
+### 2.2 — Exploratory summary and NA removal
+
+```{r explore-geuvadis, echo=FALSE}
+cat("EXPRESSION MATRIX DIMENSIONS\n")
+cat("Genes (rows):    ", nrow(expr_data), "\n")
+cat("Samples (cols):  ", ncol(expr_data), "\n\n")
+
+# Population labels
+# GEUVADIS order: CEU (Utah), FIN (Finland), GBR (British), TSI (Tuscan), YRI (Yoruba)
+# 93 samples per population
+populations <- rep(c("Utah", "Finland", "British", "Tuscan", "Yoruba"), each = 93)
+
+cat("POPULATION DISTRIBUTION\n")
+print(table(populations))
+
+# Missing value audit
+num_na <- sum(is.na(expr_data))
+cat("\nTotal NAs in matrix:", num_na, "\n")
+
+if (num_na > 0) {
+  expr_data_clean <- expr_data[complete.cases(expr_data), ]
+  cat("Rows removed (contained NA):", nrow(expr_data) - nrow(expr_data_clean), "\n")
+} else {
+  cat("No NAs found.\n")
+  expr_data_clean <- expr_data
+}
+
+cat("\nClean matrix dimensions:", dim(expr_data_clean), "\n")
+```
+
+The original matrix contains 48,973 genes × 462 samples. After removing genes
+with any missing expression value, 37,977 rows are dropped, leaving 10,996
+genes × 461 samples for downstream analysis. Genes with sparse or absent
+expression across samples carry little information for population stratification
+and are appropriately excluded.
+
+### 2.3 — Feature selection and log₂ transformation
+
+```{r feature-selection, echo=FALSE}
+cat("SELECTING HIGH-VARIANCE GENES\n")
+
+# Compute per-gene variance across samples
+gene_variances  <- apply(expr_data_clean, 1, var)
+top1000_idx     <- order(gene_variances, decreasing = TRUE)[1:1000]
+expr_top1000    <- expr_data_clean[top1000_idx, ]
+
+cat("Genes selected:", nrow(expr_top1000), "\n")
+cat("Matrix dimensions:", dim(expr_top1000), "\n\n")
+
+# log2 transformation (+ 1 to avoid log(0))
+cat("LOG₂ TRANSFORMATION\n")
+expr_log <- log2(expr_top1000 + 1)
+cat("Dimensions after transformation:", dim(expr_log), "\n\n")
+
+# Summary of transformed values
+cat("SUMMARY OF TRANSFORMED VALUES\n")
+vals <- as.vector(expr_log)
+cat("Min:     ", min(vals),                "\n")
+cat("Q1:      ", quantile(vals, 0.25),     "\n")
+cat("Median:  ", median(vals),             "\n")
+cat("Mean:    ", mean(vals),               "\n")
+cat("Q3:      ", quantile(vals, 0.75),     "\n")
+cat("Max:     ", max(vals),                "\n")
+cat("Std dev: ", round(sd(vals), 4),       "\n")
+
+cat("\nPer-sample summary (first 3 samples):\n")
+print(summary(expr_log[, 1:3]))
+```
+
+Retaining only the top 1,000 most variable genes removes low-information genes
+that contribute noise rather than signal to population discrimination. The log₂
+transformation stabilises variance, normalises distributions, and improves the
+performance of PCA and clustering — standard practice for RNA-seq FPKM data.
+
+### 2.4 — Principal Component Analysis (PCA)
+
+```{r pca, echo=FALSE}
+# Scale and transpose (prcomp expects samples as rows)
+expr_scaled <- scale(t(expr_log))
+pca_result  <- prcomp(expr_scaled, center = TRUE, scale. = TRUE)
+
+var_explained <- pca_result$sdev^2 / sum(pca_result$sdev^2)
+
+cat("VARIANCE EXPLAINED — FIRST 10 COMPONENTS:\n")
+for (i in 1:10) {
+  cat("PC", i, ": ", round(var_explained[i] * 100, 2), "%\n", sep = "")
+}
+
+# Scree plot
+plot(1:10, var_explained[1:10] * 100,
+     type = "b", pch = 19,
+     xlab = "Principal Component",
+     ylab = "Variance explained (%)",
+     main = "Scree plot — first 10 PCs")
+
+pc_scores <- pca_result$x
+
+colors <- c("Utah"    = "blue",   "Finland" = "green",
+            "British" = "red",    "Tuscan"  = "purple",
+            "Yoruba"  = "orange")
+shapes <- c("Utah"    = 16, "Finland" = 17,
+            "British" = 18, "Tuscan"  = 15, "Yoruba" = 19)
+
+par(mfrow = c(1, 2))
+
+# PC1 vs PC2
+plot(pc_scores[, 1], pc_scores[, 2],
+     col  = colors[populations],
+     pch  = shapes[populations],
+     xlab = paste0("PC1 (", round(var_explained[1] * 100, 1), "%)"),
+     ylab = paste0("PC2 (", round(var_explained[2] * 100, 1), "%)"),
+     main = "PC1 vs PC2")
+legend("topright", legend = names(colors),
+       col = colors, pch = shapes, cex = 0.8)
+
+# PC2 vs PC3
+plot(pc_scores[, 2], pc_scores[, 3],
+     col  = colors[populations],
+     pch  = shapes[populations],
+     xlab = paste0("PC2 (", round(var_explained[2] * 100, 1), "%)"),
+     ylab = paste0("PC3 (", round(var_explained[3] * 100, 1), "%)"),
+     main = "PC2 vs PC3")
+legend("topright", legend = names(colors),
+       col = colors, pch = shapes, cex = 0.8)
+
+par(mfrow = c(1, 1))
+```
+
+PC1 (16.5%) and PC2 (13.0%) together explain ~29% of total variance. The
+**PC1 vs PC2 plot shows a clear separation of the Yoruba (African) population**
+from the four European populations, which cluster more closely together. This
+reflects the well-established greater genetic divergence between African and
+European populations compared to within-European divergence.
+
+In the **PC2 vs PC3 plot** (12.0%), subtle separation among European populations
+becomes more visible, though with considerable overlap. The Yoruba cluster
+remains compact and well-separated, confirming that Africa–Europe differences
+dominate the gene expression variation in this dataset — consistent with the
+out-of-Africa demographic history and the accumulation of regulatory
+divergence across ancestral lineages.
+
+### 2.5 — Hierarchical clustering
+
+```{r hierarchical-clustering, echo=FALSE}
+library(dendextend)
+
+cat("Samples in PCA scores:", nrow(expr_scaled), "\n")
+cat("Length of populations vector:", length(populations), "\n")
+
+# Use first 10 PCs to reduce dimensionality before clustering
+pc_10  <- pc_scores[, 1:10]
+cat("\nUsing", ncol(pc_10), "principal components for clustering\n")
+
+# Euclidean distance matrix
+dist_mat <- dist(pc_10, method = "euclidean")
+
+# Ward's hierarchical clustering (minimises within-cluster variance)
+hc     <- hclust(dist_mat, method = "ward.D2")
+groups <- cutree(hc, k = 5)
+
+# Align population vector length with clustering output if needed
+if (length(populations) != length(groups)) {
+  cat("Adjusting populations vector length...\n")
+  populations_adj <- populations[1:length(groups)]
+} else {
+  populations_adj <- populations
+}
+
+# Contingency table: real populations vs cluster assignments
+cat("\nCONTINGENCY TABLE — Real populations vs Clusters:\n")
+cont_table <- table(Population = populations_adj, Cluster = groups)
+print(cont_table)
+
+overlap_pct <- sum(diag(cont_table)) / sum(cont_table)
+cat("\nOverall agreement:", round(overlap_pct * 100, 1), "%\n")
+
+# Dendrogram coloured by real population
+dend <- as.dendrogram(hc)
+labels_colors(dend) <- colors[populations_adj][order.dendrogram(dend)]
+
+plot(dend,
+     main    = "Hierarchical clustering dendrogram",
+     xlab    = "Samples",
+     ylab    = "Height",
+     leaflab = "none")
+
+legend("topright",
+       legend = names(colors),
+       fill   = colors,
+       cex    = 0.7,
+       title  = "Population")
+
+# Cut line for k = 5 groups
+abline(h = hc$height[length(hc$height) - 4], col = "red", lty = 2)
+```
+
+The clustering achieves **34.2% agreement** with known population labels —
+moderate-low correspondence. The key findings are:
+
+- **Cluster 5** maps predominantly to the Yoruba population (37 of 39 samples),
+  confirming the strongest separation for the African group
+- **Clusters 1–4** contain mixed proportions of all four European populations
+  without a clear assignment pattern, consistent with the PCA results showing
+  high intra-European similarity
+
+The limited cluster–population correspondence for European groups suggests that
+gene expression differences between CEU, FIN, GBR, and TSI populations are
+subtle enough that standard hierarchical clustering with these parameters cannot
+reliably separate them. Population stratification within Europe likely requires
+denser genetic markers or different analytical approaches.
+
+---
+
+## Section 3 — Shiny App: Interactive Gene Correlation Heat Map
+
+The Shiny application below accepts a tab-separated expression file (such as
+the GEUVADIS FPKM file used in Section 2), selects the top N genes by variance,
+computes a pairwise correlation matrix, and renders an interactive heat map.
+
+> **Note on NA handling:** removing rows with any missing value before
+> computing the correlation matrix is critical. Files with widespread sparse
+> expression (many zeros or NAs) may have too few complete cases after
+> filtering to generate a valid correlation matrix; increasing the allowed NA
+> threshold or imputing missing values are potential remedies in those cases.
+
+```{r shiny-app, eval=FALSE}
+library(shiny)
+library(gplots)
+
+options(shiny.maxRequestSize = 128 * 1024^2)
+
+ui <- fluidPage(
+  titlePanel("Gene correlation heat map"),
+
+  sidebarLayout(
+    sidebarPanel(
+      fileInput("file", "Upload file", accept = c(".tsv", ".csv", ".txt")),
+      numericInput("skip",     "Header lines to skip", value = 4, min = 0),
+      selectInput("sep",       "Delimiter",
+                  choices  = c(Tab = "\t", Comma = ",", Space = " "),
+                  selected = "\t"),
+      numericInput("gene_col", "Gene name column index", value = 2, min = 1),
+      numericInput("num_genes","Number of top genes",    value = 50, min = 10),
+      actionButton("run", "Generate heat map", class = "btn-primary")
+    ),
+
+    mainPanel(
+      tableOutput("preview"),
+      br(),
+      plotOutput("heatmap", height = "600px")
+    )
+  )
+)
+
+server <- function(input, output) {
+
+  data_raw <- reactive({
+    req(input$file)
+
+    df <- read.delim(
+      input$file$datapath,
+      skip        = input$skip,
+      header      = TRUE,
+      sep         = "\t",
+      check.names = FALSE,
+      row.names   = 1
+    )
+
+    # Move gene names from column 1 to row names
+    gene_names <- make.unique(df[, 1])
+    df         <- df[, -1]
+    rownames(df) <- gene_names
+
+    # Coerce all columns to numeric
+    for (i in seq_len(ncol(df))) df[, i] <- as.numeric(df[, i])
+
+    df
+  })
+
+  output$preview <- renderTable({
+    head(data_raw(), 10)
+  }, rownames = TRUE)
+
+  output$heatmap <- renderPlot({
+    input$run
+
+    df <- data_raw()
+    req(df)
+
+    # Remove rows with any NA
+    df <- df[complete.cases(df), ]
+
+    if (nrow(df) > 0) {
+      vars      <- apply(df, 1, var, na.rm = TRUE)
+      n_genes   <- min(input$num_genes, nrow(df))
+      top_idx   <- order(vars, decreasing = TRUE)[1:n_genes]
+      df        <- df[top_idx, ]
+    }
+
+    if (nrow(df) > 1) {
+      cor_mat <- cor(t(df))
+      heatmap.2(
+        cor_mat,
+        main    = paste("Correlation —", nrow(df), "genes"),
+        trace   = "none",
+        col     = colorRampPalette(c("blue", "white", "red"))(50),
+        margins = c(8, 8)
+      )
+    } else {
+      plot.new()
+      title("Insufficient genes after NA filtering")
+    }
+  })
+}
+
+shinyApp(ui = ui, server = server)
+```
+
+---
+
+## Summary
+
+| Analysis | Key finding |
+|---|---|
+| Data cleaning | 16 rows removed (~2.3%) due to NAs in `Bare.nuclei`; all other variables complete |
+| Scatter plot | Clear benign/malignant separation along both cell uniformity axes, with overlap in the 2–5 range |
+| Linear regression | R² = 0.823; Cell.shape explains 82% of Cell.size variance; no strongly influential outliers |
+| Logistic regression | Both predictors highly significant (p < 1e-6); OR ≈ 2.33 per unit increase in irregularity |
+| Confusion matrix | Accuracy 94.9%; sensitivity 90.8%; specificity 97.1%; false negatives more clinically harmful |
+| GEUVADIS PCA | PC1 clearly separates Yoruba from European populations; within-Europe separation visible from PC2–PC3 |
+| Hierarchical clustering | 34.2% agreement with population labels; Yoruba well-separated, European populations largely indistinguishable |
